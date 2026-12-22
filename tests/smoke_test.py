@@ -235,6 +235,47 @@ def main() -> int:
         cards = figure_cards(ctx.summary_engine, src, fac, n=2)
         check("şekilli kart", len(cards) >= 1 and bool(cards[0].get("image")))
     step(ocr_and_figure_cards)
+
+    def image_cards():
+        # dışarıdan resimle kart: dosya adından cevap, kitap şekli listesi, düzenleyicide resim, yapay zekâ toplu
+        import base64
+        from PIL import Image
+        from core import figures
+        from core.cards import ai_image_cards, answer_from_caption, answer_from_filename
+        from ui.cards_page import CardDialog
+        from ui.image_cards import ImageCardsDialog
+        check("dosya adından cevap", answer_from_filename("02_Sol_alt_lob_pnomonisi.jpg") == "Sol alt lob pnomonisi"
+              and answer_from_filename("IMG_20261222_101112.jpg") == "")
+        check("şekil başlığından cevap", answer_from_caption("Şekil 2. Akut inferior MI") == "Akut inferior MI")
+        p1 = TMP / "Akut_inferior_MI.png"
+        Image.new("RGB", (1600, 900), (200, 30, 30)).save(p1)
+        p2 = TMP / "IMG_0001.jpg"
+        Image.new("RGB", (400, 300), (30, 30, 200)).save(p2)
+        dlg = ImageCardsDialog(ctx)
+        dlg.add_paths([str(p1), str(p2)])
+        cards = dlg.build_cards()
+        check("resimlerden kart", len(cards) == 2 and cards[0]["back"] == "Akut inferior MI" and cards[1]["back"] == ""
+              and all(c["image"] for c in cards))
+        from PIL import Image as I2
+        import io
+        im = I2.open(io.BytesIO(base64.b64decode(cards[0]["image"])))
+        check("resim küçültüldü", max(im.size) <= 1100, str(im.size))
+        res = ai_image_cards(fac(), [{"image": c["image"], "hint": ""} for c in cards])
+        check("yapay zekâ toplu resim kartı", len(res) == 2 and res[0]["back"])
+        added = ctx.db.add_cards(cards, "Resim testi", "resim", ctx.profile)
+        check("aynı soru farklı resim kaydedildi", added == 2, str(added))
+        figs = figures.list_figures(str(BOOK), list(range(1, 12)), 1)
+        check("kitap şekilleri listelendi", len(figs) >= 1, str(len(figs)))
+        cd = CardDialog({"deck": "x", "front": "s", "back": "c", "image": cards[0]["image"]}, ["x"])
+        check("kart düzenleyicide resim", cd.values()["image"] == cards[0]["image"])
+        cd.image.set("")
+        check("resim kaldırıldı", cd.values()["image"] == "")
+        cid = ctx.db.list_cards(deck="Resim testi", profile=ctx.profile)[0]["id"] if hasattr(ctx.db, "list_cards") else None
+        if cid:
+            ctx.db.update_card(cid, image="")
+            check("karttan resim silindi", not [c for c in ctx.db.list_cards(deck="Resim testi", profile=ctx.profile)
+                                                if c["id"] == cid][0]["image"])
+    step(image_cards)
     QTimer.singleShot(300, run)
     qa.exec()
     print("\n".join(LOG))

@@ -511,14 +511,19 @@ BEGIN INSERT OR REPLACE INTO tombstones(uid, tbl, at) VALUES (OLD.uid, '{t}', {n
     def add_cards(self, cards: list[dict], deck: str, source: str = "", profile: str = "") -> int:
         now = time.time()
         with self._lock:
-            existing = {r[0].strip().lower() for r in self.conn.execute(
-                "SELECT front FROM cards WHERE deck = ? AND profile = ?", (deck, profile)).fetchall()}
+            import hashlib
+
+            def key(front: str, image: str) -> str:   # resimli kartlarda aynı soru farklı resimle tekrar olabilir
+                return front.strip().lower() + ("#" + hashlib.md5(image.encode()).hexdigest() if image else "")
+            existing = {key(r[0], r[1] or "") for r in self.conn.execute(
+                "SELECT front, image FROM cards WHERE deck = ? AND profile = ?", (deck, profile)).fetchall()}
             rows = []
             for c in cards:
                 front = (c.get("front") or "").strip()
-                if not front or front.lower() in existing:
+                k = key(front, c.get("image") or "")
+                if not front or k in existing:
                     continue
-                existing.add(front.lower())
+                existing.add(k)
                 rows.append((now, deck, front, (c.get("back") or "").strip(), c.get("image") or "",
                              c.get("topic") or "", source, profile, now))
             self.conn.executemany("INSERT INTO cards(created_at, deck, front, back, image, topic, source, profile, "
@@ -586,7 +591,7 @@ BEGIN INSERT OR REPLACE INTO tombstones(uid, tbl, at) VALUES (OLD.uid, '{t}', {n
             self.conn.commit()
 
     def update_card(self, cid: int, **fields) -> None:
-        allowed = {k: v for k, v in fields.items() if k in ("front", "back", "deck", "topic")}
+        allowed = {k: v for k, v in fields.items() if k in ("front", "back", "deck", "topic", "image")}
         if not allowed:
             return
         with self._lock:

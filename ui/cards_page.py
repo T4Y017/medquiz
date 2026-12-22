@@ -36,15 +36,18 @@ class CardDialog(QDialog):
     def __init__(self, card: dict | None, decks: list[str], parent=None):
         super().__init__(parent)
         self.setWindowTitle("Bilgi kartı")
-        self.resize(560, 380)
+        self.resize(600, 520)
         f = QFormLayout(self)
         self.deck = QLineEdit((card or {}).get("deck") or (decks[0] if decks else "Kartlarım"))
         self.front = QPlainTextEdit((card or {}).get("front", ""))
         self.back = QPlainTextEdit((card or {}).get("back", ""))
         self.front.setPlaceholderText("Soru (ön yüz)")
         self.back.setPlaceholderText("Cevap (arka yüz)")
+        from .image_cards import ImageField
+        self.image = ImageField((card or {}).get("image", ""))
         f.addRow("Deste", self.deck)
         f.addRow("Ön yüz", self.front)
+        f.addRow("Resim (ön yüz)", self.image)
         f.addRow("Arka yüz", self.back)
         bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Save).setText("Kaydet")
@@ -55,7 +58,15 @@ class CardDialog(QDialog):
 
     def values(self) -> dict:
         return {"deck": self.deck.text().strip() or "Kartlarım", "front": self.front.toPlainText().strip(),
-                "back": self.back.toPlainText().strip()}
+                "back": self.back.toPlainText().strip(), "image": self.image.b64}
+
+    def keyPressEvent(self, e):
+        from PySide6.QtGui import QKeySequence
+        if e.matches(QKeySequence.Paste) and not (self.front.hasFocus() or self.back.hasFocus()
+                                                  or self.deck.hasFocus()):
+            self.image.paste()
+            return
+        super().keyPressEvent(e)
 
 
 class CardPreviewDialog(QDialog):
@@ -269,6 +280,11 @@ class CardsPage(QWidget):
         self.src_btn.setToolTip("Kütüphanedeki kitap/makaleden (istersen belli sayfalar ya da bir konu) doğrudan kart üret")
         self.src_btn.clicked.connect(self.cards_from_sources)
         tl.addWidget(self.src_btn)
+        self.img_btn = QPushButton("🖼 Resimlerden kart yap")
+        self.img_btn.setToolTip("Kendi resimlerinden, ekran görüntüsünden ya da kitaptaki şekillerden kart; cevap dosya "
+                                "adından/şekil başlığından gelebilir (yapay zekâ gerekmez)")
+        self.img_btn.clicked.connect(self.cards_from_images)
+        tl.addWidget(self.img_btn)
         tl.addWidget(self.all_btn)
         tl.addWidget(self.study_btn)
         lay.addWidget(top)
@@ -329,13 +345,15 @@ class CardsPage(QWidget):
         rl.addWidget(self.tbl, 1)
         self.empty = QLabel(
             "<h3>Henüz bilgi kartın yok</h3>"
-            "<p>Kart yapmanın üç yolu var:</p><ul>"
+            "<p>Kart yapmanın dört yolu var:</p><ul>"
             "<li>Yukarıdaki <b>📚 Kaynaktan kart yap</b>: kütüphanendeki kitap ya da makaleyi seç (istersen sayfa "
             "aralığı ya da konu yaz), yapay zekâ doğrudan kaynaktan kart çıkarsın.</li>"
             "<li><b>Özet</b> sekmesinde bir özet oluştur ya da aç → altındaki <b>🃏 Bilgi kartı yap</b>. "
             "Yapay zekâ özetten tek bilgilik soru–cevap kartları çıkarır; kaydetmeden önce görürsün.</li>"
             "<li><b>Quiz</b>'de bir soruyu cevapladıktan sonra <b>🃏 Karta ekle</b> — özellikle yanlış "
-            "yaptıklarını.</li></ul><p>Ya da sağ üstteki <b>+ Yeni kart</b> ile kendin yaz.</p>")
+            "yaptıklarını.</li>"
+            "<li><b>🖼 Resimlerden kart yap</b>: kendi resimlerin, ekran görüntüsü ya da kitaptaki şekiller. Cevap "
+            "dosya adından ya da şekil başlığından gelir — yapay zekâ gerekmez.</li></ul><p>Ya da sağ üstteki <b>+ Yeni kart</b> ile kendin yaz.</p>")
         self.empty.setWordWrap(True)
         self.empty.setObjectName("muted")
         self.empty.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -406,7 +424,8 @@ class CardsPage(QWidget):
         dlg = CardDialog({"deck": self._deck() or (decks[0] if decks else "Kartlarım")}, decks, self)
         if dlg.exec():
             v = dlg.values()
-            if v["front"]:
+            if v["front"] or v["image"]:
+                v["front"] = v["front"] or "Bu görüntüdeki bulgu / tanı nedir?"
                 self.ctx.db.add_cards([v], v["deck"], "elle", self.ctx.profile)
                 self.ctx.cards_changed.emit()
 
@@ -494,6 +513,62 @@ class CardsPage(QWidget):
         self.ctx.runner.start(lambda p, t: cards_from_source(engine, src, factory, n, topic,
                                                              should_stop=lambda: t.cancelled, language=lang,
                                                              n_images=n_img),
+                              on_result=done, on_error=fail)
+
+    def cards_from_images(self):
+        from .image_cards import ImageCardsDialog
+        dlg = ImageCardsDialog(self.ctx, self)
+        if not dlg.exec():
+            return
+        self.ctx.settings.extra["image_card_q"] = dlg.question.text().strip()
+        mode = dlg.mode.currentData()
+        self.ctx.settings.extra["image_card_mode"] = mode
+        self.ctx.settings.save()
+        deck = dlg.deck.currentText().strip() or "Resimli kartlar"
+
+        def preview_and_save(cards):
+            prev = CardPreviewDialog(cards, deck, self)
+            if not prev.exec():
+                return
+            chosen = prev.cards()
+            name = prev.deck.text().strip() or deck
+            added = self.ctx.db.add_cards(chosen, name, "resim", self.ctx.profile)
+            self.ctx.cards_changed.emit()
+            self._select_deck(name)
+            QMessageBox.information(self, "Bilgi kartları", f"🃏 {added} resimli kart “{name}” destesine eklendi."
+                                    + (f" ({len(chosen) - added} tanesi zaten destede vardı.)"
+                                       if len(chosen) > added else ""))
+
+        if mode != "ai":
+            preview_and_save(dlg.build_cards(blank=(mode == "blank")))
+            return
+        if not self.ctx.settings.has_any_key:
+            QMessageBox.warning(self, "API anahtarı gerekli", "Yapay zekâ seçeneği için Ayarlar'dan API anahtarı gir "
+                                "ya da cevabı dosya adından/şekil başlığından al.")
+            return
+        from core.cards import ai_image_cards
+        from core.quiz import make_llm
+        items = dlg.items()
+        lang = self.ctx.settings.extra.get("content_lang", "tr")
+        factory = self.ctx.engine.llm_factory
+        self.img_btn.setEnabled(False)
+        self.img_btn.setText("Kartlar hazırlanıyor…")
+
+        def done(res):
+            self.img_btn.setEnabled(True)
+            self.img_btn.setText("🖼 Resimlerden kart yap")
+            missing = len(items) - len(res)
+            if missing:
+                QMessageBox.information(self, "Bilgi kartları", f"{missing} resim için yapay zekâ kart yazamadı; "
+                                        "onların cevabı dosya adından/şekil başlığından alındı, önizlemede düzeltebilirsin.")
+            preview_and_save(dlg.build_cards(res))
+
+        def fail(e):
+            self.img_btn.setEnabled(True)
+            self.img_btn.setText("🖼 Resimlerden kart yap")
+            QMessageBox.warning(self, "Bilgi kartı", f"{e}\n\nCevapları dosya adından/şekil başlığından almayı dene.")
+
+        self.ctx.runner.start(lambda p, t: ai_image_cards(make_llm(factory, "light"), items, lang),
                               on_result=done, on_error=fail)
 
     def _select_deck(self, name: str):

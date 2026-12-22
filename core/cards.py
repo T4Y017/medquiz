@@ -1,6 +1,8 @@
 """Bilgi kartları: özetten ya da çözülen sorudan soru–cevap kartları üretir."""
 from __future__ import annotations
 
+import re
+
 from . import normalize as nz
 
 SYSTEM_CARDS = """Sen tıp öğrencileri için bilgi kartı (ön yüz: soru, arka yüz: kısa cevap) hazırlayan bir eğitimcisin.
@@ -151,4 +153,90 @@ def cards_from_source(engine, src, llm_factory, n: int = 25, topic: str = "", sh
         except Exception as e:  # noqa: BLE001
             import logging
             logging.getLogger(__name__).warning("Şekilli kart üretilemedi: %s", e)
+    return out
+
+
+
+# ------------------------------------------------------------------ dışarıdan resimle kart
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff")
+DEFAULT_IMAGE_QUESTION = "Bu görüntüdeki bulgu / tanı nedir?"
+_CAMERA_NAMES = re.compile(r"^(img|dsc|dcim|pxl|photo|image|screenshot|ekran ?görüntüsü|whatsapp|scan|tarama|"
+                           r"resim|foto|capture)?[\s_\-\d.()]*$", re.IGNORECASE)
+
+
+def image_to_b64(data: bytes, max_px: int = 1100) -> str:
+    """Herhangi bir resim dosyasını kart için küçültülmüş JPEG'e (base64) çevirir."""
+    import base64
+    import io
+
+    from PIL import Image, ImageOps
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    if img.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        img = img.convert("RGBA")
+        bg.paste(img, mask=img.split()[-1])
+        img = bg
+    img = img.convert("RGB")
+    if max(img.size) > max_px:
+        img.thumbnail((max_px, max_px))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def answer_from_filename(name: str) -> str:
+    """'Sol_alt_lob_pnomonisi.jpg' → 'Sol alt lob pnomonisi'; kamera/ekran görüntüsü adlarında boş."""
+    from pathlib import Path
+    stem = Path(name).stem
+    stem = re.sub(r"^\s*\d+[\s._\-)]+", "", stem)          # baştaki sıra numarası: "01 - ..."
+    stem = " ".join(re.sub(r"[_]+|(?<=\w)-(?=\w)", " ", stem).split())
+    if not stem or _CAMERA_NAMES.match(stem):
+        return ""
+    meaningful = re.sub(r"\b(img|dsc|pxl|photo|image|screenshot|ekran|görüntüsü|whatsapp|scan|tarama|resim|foto|"
+                        r"capture|at|copy|kopya)\b", "", stem, flags=re.IGNORECASE)
+    if sum(ch.isalpha() for ch in meaningful) < 3:       # yalnızca tarih/numara kaldıysa anlamlı ad değil
+        return ""
+    return stem[:1].upper() + stem[1:]
+
+
+def answer_from_caption(caption: str) -> str:
+    """'Şekil 2. Sol alt lob pnömonisi, PA akciğer grafisi' → 'Sol alt lob pnömonisi, PA akciğer grafisi'."""
+    rest = re.sub(r"^(?:Şekil|Sekil|Resim|Figür|Figure|Fig\.|Görüntü)\s*\d+[\w.\-]*\s*[.:\-–]?\s*", "",
+                  caption or "", flags=re.IGNORECASE)
+    return rest.strip()
+
+
+SYSTEM_IMG_CARDS = """Sen tıp öğrencileri için ŞEKİLLİ bilgi kartı hazırlayan bir eğitimcisin. Sana numaralı görüntüler
+ve (varsa) her birinin ipucu (dosya adı ya da kitaptaki şekil başlığı) verilir. Her görüntü için bir kart yaz: ön yüzde
+görüntüye bakarak cevaplanacak kısa bir soru (cevabı söyleme), arka yüzde kısa cevap ve görüntüde nereye bakılacağı
+(en fazla 2 cümle). İpucu varsa cevabı ona dayandır; ipucuyla çelişen yorum yapma. Görüntü tıbbi değilse ya da
+anlaşılmıyorsa "usable": false yap.
+YALNIZCA şu JSON'u döndür: {"cards": [{"image": 1, "usable": true, "front": "soru", "back": "cevap"}]}"""
+
+
+def ai_image_cards(llm, items: list[dict], language: str = "tr", batch: int = 6) -> dict[int, dict]:
+    """items: [{"image": b64, "hint": str}] → {sıra: {"front","back"}}. Görüntüler küçültülüp toplu gönderilir
+    (kota/token tasarrufu); hafif model yeterli."""
+    import base64
+    out: dict[int, dict] = {}
+    for start in range(0, len(items), batch):
+        group = items[start:start + batch]
+        parts: list[dict] = [{"type": "text", "text": f"{len(group)} görüntü var; her biri için 1 kart yaz."
+                              + (" LANGUAGE: write the cards in ENGLISH." if language == "en" else "")}]
+        for k, it in enumerate(group, 1):
+            small = image_to_b64(base64.b64decode(it["image"]), max_px=640)
+            parts.append({"type": "text", "text": f"--- GÖRÜNTÜ {k}" + (f" — ipucu: {it['hint']}" if it.get("hint")
+                                                                          else "")})
+            parts.append({"type": "image", "data": base64.b64decode(small), "mime": "image/jpeg"})
+        data = llm.complete_json(SYSTEM_IMG_CARDS, parts, max_tokens=4000, temperature=0.2)
+        for c in nz.items(data, "cards", "kartlar", "items"):
+            if not isinstance(c, dict) or c.get("usable") is False:
+                continue
+            try:
+                k = int(c.get("image") or c.get("figure") or 0)
+            except (TypeError, ValueError):
+                continue
+            front, back = nz.text(c.get("front")), nz.text(c.get("back"))
+            if 1 <= k <= len(group) and front and back:
+                out[start + k - 1] = {"front": front, "back": back}
     return out

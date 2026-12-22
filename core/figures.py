@@ -78,9 +78,14 @@ def page_figures(pdf, page_no: int, doc_id: int = 0) -> list[Figure]:
             out.append(Figure(doc_id, page_no, (l, b, r, t), (w, h)))
         if out:
             text = page.get_textpage().get_text_range() or ""
-            caps = [m.group(0) for m in _CAPTION.finditer(text)]
+            # tam başlık satırı ("Şekil 2. Sol alt lob pnömonisi"), yoksa yalnızca numara
+            lines = [" ".join(ln.split()) for ln in text.splitlines()]
+            caps = [ln[:200] for ln in lines if re.match(r"^(?:Şekil|Sekil|Resim|Figür|Figure|Fig\.|Görüntü)\s*\d+",
+                                                          ln, re.IGNORECASE)]
+            if not caps:
+                caps = [m.group(0) for m in _CAPTION.finditer(text)]
             for i, f in enumerate(out):
-                f.caption = caps[i] if i < len(caps) else (caps[0] if caps else "")
+                f.caption = caps[i] if i < len(caps) else (caps[0] if len(caps) == 1 else "")
                 f.context = " ".join(text.split())[:2500]
         return out
     finally:
@@ -162,3 +167,26 @@ def find_figures(docs: list[dict], n: int, pages_hint: dict[int, list[int]] | No
         if len(found) >= n:
             break
     return found
+
+
+def list_figures(path: str, pages: list[int], doc_id: int = 0, limit: int = 80, progress=None) -> list[Figure]:
+    """Verilen sayfalardaki TÜM şekiller (kesilmiş), kullanıcının seçmesi için. Yapay zekâ kullanmaz."""
+    import pypdfium2 as pdfium
+    pdf = pdfium.PdfDocument(path)
+    out: list[Figure] = []
+    try:
+        for i, p in enumerate(pages):
+            if not 1 <= p <= len(pdf) or len(out) >= limit:
+                continue
+            for f in page_figures(pdf, p, doc_id):
+                try:
+                    f.image = render(pdf, f)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not is_blank(f.image):
+                    out.append(f)
+            if progress:
+                progress(i + 1, len(pages))
+    finally:
+        pdf.close()
+    return out[:limit]
